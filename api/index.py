@@ -40,3 +40,36 @@ def detail(film_id: str):
         if film.id == film_id:
             return film
     raise HTTPException(status_code=404,detail="Film not found")
+
+# External discovery: no database or private credentials required for TVmaze.
+import os
+import json
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from urllib.error import URLError
+from functools import lru_cache
+from time import monotonic
+
+@lru_cache(maxsize=128)
+def _remote(source, query, bucket):
+    if source == "series":
+        url = "https://api.tvmaze.com/search/shows?" + urlencode({"q": query})
+        headers = {"User-Agent": "Filmara/5.3"}
+    else:
+        token = os.environ.get("TMDB_READ_TOKEN")
+        if not token:
+            raise HTTPException(503, "Movie provider not configured")
+        url = "https://api.themoviedb.org/3/search/movie?" + urlencode({"query": query, "language": "ar-SA", "include_adult": "false"})
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    try:
+        with urlopen(Request(url, headers=headers), timeout=8) as response:
+            data = json.load(response)
+    except (URLError, TimeoutError, ValueError):
+        raise HTTPException(502, "External provider unavailable")
+    if source == "series":
+        return [{"id": x["show"]["id"], "title": x["show"]["name"], "poster": (x["show"].get("image") or {}).get("medium"), "year": (x["show"].get("premiered") or "")[:4], "url": x["show"].get("url")} for x in data[:20]]
+    return [{"id": x["id"], "title": x["title"], "poster": "https://image.tmdb.org/t/p/w500"+x["poster_path"] if x.get("poster_path") else None, "year": (x.get("release_date") or "")[:4], "url": "https://www.themoviedb.org/movie/"+str(x["id"])} for x in data.get("results", [])[:20]]
+
+@app.get("/api/discover")
+def discover(q: str = Query(..., min_length=2, max_length=100), source: str = Query("series", pattern="^(series|movies)$")):
+    return {"source": source, "items": _remote(source, q.strip(), int(monotonic() // 300))}
